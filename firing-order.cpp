@@ -2113,6 +2113,7 @@ struct PadSample {
     unsigned buttons = 0;
     double rt = 0, lt = 0;         // triggers, 0..1 after the dead zone
     double lx = 0, ly = 0;         // left stick, -1..1 after the dead zone
+    double rx = 0, ry = 0;         // right stick, -1..1 after the dead zone
 };
 
 class Gamepad {
@@ -2196,6 +2197,7 @@ private:
                         if (s.rt > 0.08) s.buttons |= PadRT;
                         if (s.lt > 0.08) s.buttons |= PadLT;
                         s.lx = stick(p.lx, p.ly, s.ly);
+                        s.rx = stick(p.rx, p.ry, s.ry);
                     } else { active = -1; scanWait = 0.5; }
                 }
             }
@@ -2313,25 +2315,27 @@ static int runInteractive() {
         const PadSample ps = pad.sample();
         double padGas = 0, padBrake = 0; bool padClutch = false;
         if (ps.connected) {
-            if (!padWasConnected) { padWasConnected = true; say("Controller connected: RT gas, LT brake, A ignition, B/X gear, D-pad engine, Start rumble"); }
+            if (!padWasConnected) { padWasConnected = true; say("Controller connected: RT gas, LT brake, D-pad gear, A blip, X clutch, Y ignition, Start rumble"); }
             const unsigned edge = ps.buttons & ~padPrev;
             auto btn = [&](unsigned b) { return (edge & b) != 0; };
-            if (btn(PadA))      pressed.push_back('e');                 // A: ignition
-            if (btn(PadB))      pressed.push_back('x');                 // B: gear up
-            if (btn(PadX))      pressed.push_back('z');                 // X: gear down
-            if (btn(PadY))      pressed.push_back('g');                 // Y: automatic gearbox
-            if (btn(PadLB))     pressed.push_back(' ');                 // LB: blip
-            if (btn(PadLThumb)) pressed.push_back('t');                 // left stick click: traction control
-            if (btn(PadRThumb)) pressed.push_back('c');                 // right stick click: microphone
-            if (btn(PadBack))   pressed.push_back('a');                 // Back/View: auto-drive
+            if (btn(PadA))       pressed.push_back(' ');                // A: blip
+            if (btn(PadB))       pressed.push_back('t');                // B: traction control
+            if (btn(PadY))       pressed.push_back('e');                // Y: ignition
+            if (btn(PadRB))      pressed.push_back('g');                // RB: automatic gearbox
+            if (btn(PadLB))      pressed.push_back('c');                // LB: microphone
+            if (btn(PadDpadUp))  pressed.push_back('x');                // D-pad up: gear up
+            if (btn(PadDpadDown)) pressed.push_back('z');               // D-pad down: gear down
+            if (btn(PadLThumb))  pressed.push_back('t');                // left stick click: traction control
+            if (btn(PadRThumb))  pressed.push_back('c');                // right stick click: microphone
+            if (btn(PadBack))    pressed.push_back('a');                // Back/View: auto-drive
             if (btn(PadStart)) { rumbleOn = !rumbleOn; say(rumbleOn ? "Controller rumble on" : "Controller rumble off"); }
             int dir = (ps.buttons & PadDpadRight) || ps.lx > 0.6 ? 1 : (ps.buttons & PadDpadLeft) || ps.lx < -0.6 ? -1 : 0;
             if (dir != padRepeatDir) { padRepeatDir = dir; padRepeat = 0.45; if (dir) pressed.push_back(dir > 0 ? KRight : KLeft); }
             else if (dir && (padRepeat -= dt) <= 0) { padRepeat = 0.22; pressed.push_back(dir > 0 ? KRight : KLeft); }
-            int vol = (ps.buttons & PadDpadUp) ? 1 : (ps.buttons & PadDpadDown) ? -1 : 0;
+            int vol = ps.ry > 0.6 ? 1 : ps.ry < -0.6 ? -1 : 0;          // right stick up/down: volume
             if (vol != volPrev) { volPrev = vol; volRepeat = 0.4; if (vol) pressed.push_back(vol > 0 ? '+' : '-'); }
             else if (vol && (volRepeat -= dt) <= 0) { volRepeat = 0.15; pressed.push_back(vol > 0 ? '+' : '-'); }
-            padGas = ps.rt; padBrake = ps.lt * 0.85; padClutch = (ps.buttons & PadRB) != 0;
+            padGas = ps.rt; padBrake = ps.lt * 0.85; padClutch = (ps.buttons & PadX) != 0;   // X: clutch (held)
             if ((edge & (PadRT | PadLT)) && autoOn) { autoOn = false; say("Auto-drive off, you have the pedals"); latched = 0; }
             if (edge & (PadRT | PadLT)) latched = 0;
         } else if (padWasConnected) { padWasConnected = false; say("Controller disconnected"); }
@@ -2431,9 +2435,18 @@ static int runInteractive() {
                       isRec ? "\x1b[38;5;196m\u25CF recording\x1b[0m " : "", doing);
         put(line);
         put("");
-        put("  \x1b[1mW\x1b[0m/\u2191 gas  \x1b[1mS\x1b[0m/\u2193 brake  \x1b[1mV\x1b[0m clutch  \x1b[1mSpace\x1b[0m blip  \x1b[1m0-9\x1b[0m hold throttle  \x1b[1mX\x1b[0m/\x1b[1mZ\x1b[0m gear up/down");
-        put("  \x1b[1mG\x1b[0m automatic gearbox  \x1b[1mT\x1b[0m traction control  \x1b[1mE\x1b[0m ignition  \x1b[1mA\x1b[0m auto-drive");
-        put("  \x1b[1m\u2190 \u2192\x1b[0m engine  \x1b[1mC\x1b[0m mic  \x1b[1mR\x1b[0m record  \x1b[1m+/-\x1b[0m volume  \x1b[1mQ\x1b[0m quit");
+#if defined(_WIN32)
+        if (padWasConnected) {
+            put("  \x1b[1mRT\x1b[0m gas  \x1b[1mLT\x1b[0m brake  \x1b[1mX\x1b[0m clutch  \x1b[1mA\x1b[0m blip  \x1b[1m\u2191 \u2193\x1b[0m gear  \x1b[1mY\x1b[0m ignition");
+            put("  \x1b[1mRB\x1b[0m automatic gearbox  \x1b[1mB\x1b[0m traction  \x1b[1mBack\x1b[0m auto-drive  \x1b[1mLB\x1b[0m mic");
+            put("  \x1b[1m\u2190 \u2192\x1b[0m engine  \x1b[1mR-stick\x1b[0m volume  \x1b[1mStart\x1b[0m rumble  \x1b[1mQ\x1b[0m quit  \x1b[1mR\x1b[0m record");
+        } else
+#endif
+        {
+            put("  \x1b[1mW\x1b[0m/\u2191 gas  \x1b[1mS\x1b[0m/\u2193 brake  \x1b[1mV\x1b[0m clutch  \x1b[1mSpace\x1b[0m blip  \x1b[1m0-9\x1b[0m hold throttle  \x1b[1mX\x1b[0m/\x1b[1mZ\x1b[0m gear up/down");
+            put("  \x1b[1mG\x1b[0m automatic gearbox  \x1b[1mT\x1b[0m traction control  \x1b[1mE\x1b[0m ignition  \x1b[1mA\x1b[0m auto-drive");
+            put("  \x1b[1m\u2190 \u2192\x1b[0m engine  \x1b[1mC\x1b[0m mic  \x1b[1mR\x1b[0m record  \x1b[1m+/-\x1b[0m volume  \x1b[1mQ\x1b[0m quit");
+        }
         std::string warn = cpu > 0.9 ? "This computer cannot keep up; build with optimisation (-O2)" : "";
         o += "  \x1b[38;5;214m" + (T < noteUntil ? note : warn) + "\x1b[0m\x1b[K\x1b[J";
         screenWrite(o);
