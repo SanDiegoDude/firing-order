@@ -272,6 +272,15 @@ struct Telemetry {
     int  gear = 0;
     bool running = false, limiter = false, shifting = false, clutchSlip = false, traction = false, launch = false;
     bool automatic = false, tcOn = true;
+#if defined(_WIN32)
+    // Controller rumble (see RumbleModel)
+    bool cranking = false;
+    double idleRpm = 850, redlineRpm = 6500;
+    double cycleDeg = 720, litres = 2, boostMax = 0, burnVar = 0.03;
+    int    cylinders = 4;
+    bool   diesel = false, turbo = false, rotary = false, twoStroke = false, flap = false;
+    double hTotRe[10]{}, hTotIm[10]{}, hBnkRe[10]{}, hBnkIm[10]{}, hHdrRe[10]{}, hHdrIm[10]{};
+#endif
 };
 
 class Engine {
@@ -312,6 +321,40 @@ public:
     void neutral() { if (gear || shifting) { queued = 0; beginShift(0); } }
     double gearRpm(int g) const { return wheel * ratio(g) * 60 / (2 * PI); }              // rpm the wheels would ask for
 
+    // Firing-pattern harmonics over one engine cycle, for the controller rumble beat.
+#if defined(_WIN32)
+    void rumbleCharacter(Telemetry& t) const {
+        const int n = std::max(1, static_cast<int>(spec.cyl.size()));
+        t.cycleDeg = cycle; t.cylinders = n; t.litres = spec.litres;
+        t.boostMax = spec.boostBar; t.burnVar = spec.burnVar;
+        t.diesel = spec.diesel; t.turbo = spec.blown == Blown::Turbo;
+        t.rotary = spec.kind == Kind::Rotary; t.twoStroke = spec.kind == Kind::TwoStroke; t.flap = spec.flap;
+        const int bank0 = spec.cyl.empty() ? 0 : spec.cyl[0].bank;
+        int other = bank0; bool twoBanks = false;
+        for (const CylSpec& c : spec.cyl) {
+            if (c.bank == bank0) continue;
+            if (!twoBanks) { other = c.bank; twoBanks = true; }
+            else if (c.bank != other) { twoBanks = false; break; }     // more than two banks
+        }
+        double hMean = 0;
+        for (const CylSpec& c : spec.cyl) hMean += c.headerLen;
+        hMean /= n;
+        for (int k = 1; k <= 10; ++k) {
+            double tr = 0, ti = 0, br = 0, bi = 0, hr = 0, hi = 0;
+            for (const CylSpec& c : spec.cyl) {
+                const double a = 2 * PI * k * c.fireDeg / cycle, cs = std::cos(a), sn = -std::sin(a);
+                tr += cs; ti += sn;
+                if (twoBanks) { const double w = c.bank == bank0 ? 1.0 : -1.0; br += w * cs; bi += w * sn; }
+                const double hw = hMean > 1e-6 ? (c.headerLen - hMean) / hMean : 0.0;
+                hr += hw * cs; hi += hw * sn;
+            }
+            t.hTotRe[k - 1] = tr / n; t.hTotIm[k - 1] = ti / n;
+            t.hBnkRe[k - 1] = br / n; t.hBnkIm[k - 1] = bi / n;
+            t.hHdrRe[k - 1] = hr / n; t.hHdrIm[k - 1] = hi / n;
+        }
+    }
+#endif
+
     Telemetry telemetry() const {
         Telemetry t;
         t.rpm = rpm(); t.throttle = thr; t.pedal = pedal; t.brake = brake; t.clutch = 1 - clutchPedal;
@@ -321,6 +364,11 @@ public:
         t.running = ignition && rpm() > spec.idle * 0.5; t.limiter = limiting;
         t.shifting = shifting; t.clutchSlip = gear > 0 && !shifting && !locked && pedal > 0.03 && ignition;
         t.slip = slip; t.g = accel / 9.81; t.traction = tcCut > 0.08; t.launch = launchHold; t.automatic = automatic; t.tcOn = tcOn;
+#if defined(_WIN32)
+        t.cranking = ignition && (starter > 0 || catchT > 0) && !t.running;
+        t.idleRpm = spec.idle; t.redlineRpm = spec.redline;
+        rumbleCharacter(t);
+#endif
         return t;
     }
     double rpm() const { return omega * 60 / (2 * PI); }
@@ -1897,8 +1945,288 @@ static std::string gMeter(double g, int width) {
     return s + "\x1b[0m";
 }
 
+#if defined(_WIN32)
 // =============================================================================
-//  11. THE INTERACTIVE PROGRAM
+//  11. CONTROLLER RUMBLE MODEL
+// =============================================================================
+//  Controller motors cannot render single combustions: a V8 at idle already fires
+//  about 45 times a second, and the motors (and Bluetooth) smear anything that fast
+//  into one steady buzz. So this model drives them with what a hand can feel:
+//
+//   * Level: both motors rise a lot from idle to redline, rise with load, and drop
+//     when the throttle is lifted. The heavy low-frequency motor (left) carries the
+//     big, slow engines; the small high-frequency motor (right) carries small,
+//     high-revving ones, and takes over more as the revs climb.
+//   * Beat: the engine's firing pattern (every cylinder, the difference between the
+//     banks, and the header lengths) is turned into a repeating waveform over the
+//     engine cycle and played back at the crank's speed, so it keeps step with RPM.
+//     Only the slow part, below about 20 Hz, is kept. What is left is the lope of a
+//     cross-plane V8, the potato-potato of a V-twin, the off-beat of an unequal
+//     boxer: all once or twice per engine cycle, a few Hz at idle. When the revs
+//     push the beat too fast to feel, it fades into a steady level instead.
+//   * Texture: turbos add a flutter that quickens with boost, diesels a hard
+//     clatter, rotaries and two-strokes a fast "brap".
+//  The character comes from the engine spec, so an engine added later gets its own.
+
+static constexpr int kRumbleHarm = 10;          // cycle orders 1..10 kept for the beat
+
+struct RumbleOut { double low = 0, high = 0; };
+
+// Smooth fade: 1 at or below a, 0 at or above b.
+static double rumbleFade(double x, double a, double b) {
+    const double u = clampd((x - a) / (b - a), 0, 1);
+    return 1 - u * u * (3 - 2 * u);
+}
+
+class RumbleModel {
+public:
+    RumbleOut step(const Telemetry& t, int eng, bool on, bool fresh, double dt) {
+        RumbleOut o;
+        if (!on || !fresh) { wasRunning = false; return o; }
+        dt = clampd(dt, 0.0005, 0.05);
+        if (eng != lastEng) { if (lastEng >= 0) swapKick = 1; lastEng = eng; phase = 0; rough = 0; }
+        const double idle = std::max(300.0, t.idleRpm), red = std::max(idle + 500.0, t.redlineRpm);
+        const double n = clampd((t.rpm - idle) / (red - idle), 0, 1);          // 0 at idle, 1 at redline
+        const double gas = clampd(t.throttle, 0, 1);
+        load += (gas - load) * (1 - std::exp(-dt / 0.08));
+
+        if (t.shifting && !wasShifting) shiftKick = 1;
+        wasShifting = t.shifting;
+        shiftKick *= std::exp(-dt / 0.07); swapKick *= std::exp(-dt / 0.25);
+
+        double low = 0, high = 0;
+        if (t.running) {
+            // ---- character from the spec ----------------------------------
+            const double per = t.litres / std::max(1, t.cylinders);             // litres per cylinder
+            const double heavy = clampd(0.50 + 0.45 * std::log(std::max(0.05, per) / 0.5) / std::log(6.0)
+                                        + 0.10 * std::log(std::max(0.1, t.litres) / 3.0), 0.30, 1.0);
+            double loShare = 0.58 + 0.42 * heavy, hiShare = 1.25 - 0.70 * heavy;
+            if (t.diesel)    { loShare *= 1.05; hiShare *= 1.15; }
+            if (t.twoStroke) { loShare *= 0.70; hiShare *= 1.20; }
+            if (t.rotary)    { loShare *= 0.85; hiShare *= 1.15; }
+            if (t.flap)      { loShare *= 0.80; hiShare *= 1.10; }
+
+            // ---- level: idle is light, redline is strong, load adds -----------
+            const double lift = (1 - gas) * clampd((t.rpm - idle * 1.25) / (idle * 1.5), 0, 1);   // overrun
+            const double level = (0.27 + 0.50 * std::pow(n, 0.9)) * (0.84 + 0.16 * load) * (1 - 0.30 * lift)
+                                 + 0.08 * load * n;
+
+            // ---- beat: the slow part of the firing pattern, at crank speed ----
+            const double cycleDeg = std::max(180.0, t.cycleDeg);
+            const double fc = std::max(0.0, t.rpm) / 60.0 * 360.0 / cycleDeg;    // engine cycles per second
+            // Faster than about 8 cycles a second, play the same pattern slowed down by whole
+            // halvings (an octave or two lower), so the beat stays in step with RPM but slow
+            // enough for the motors and the hand: it keeps quickening as the revs rise.
+            double fp = fc;
+            for (int h = 0; h < 6 && fp > 8.5; ++h) fp *= 0.5;
+            phase += fp * dt; phase -= std::floor(phase);
+            double wT = 0, wB = 0, wH = 0;
+            for (int k = 1; k <= kRumbleHarm; ++k) {
+                // Once or twice per cycle (lope, potato-potato, off-beat) is judged at the played,
+                // slowed rate; faster pattern parts (the firing pulses themselves) only count if
+                // they are slow enough in real time, so a smooth four stays smooth.
+                const double f = k <= 2 ? k * fp : k * fc;
+                const double keep = rumbleFade(f, 12.0, 22.0);
+                if (keep <= 0) break;
+                const double a = 2 * PI * k * phase, c = std::cos(a), s = std::sin(a);
+                wT += keep * (t.hTotRe[k - 1] * c - t.hTotIm[k - 1] * s);
+                wB += keep * (t.hBnkRe[k - 1] * c - t.hBnkIm[k - 1] * s);
+                wH += keep * (t.hHdrRe[k - 1] * c - t.hHdrIm[k - 1] * s);
+            }
+            double wave = 2.0 * wT + 1.3 * wB + 1.6 * wH;
+            if (t.diesel) wave *= 1.2;
+            // Lumps push harder than the gaps between them drop, so the beat never cancels the level.
+            double beat = 1 + 1.15 * wave;
+            beat = beat > 0 ? std::pow(beat, 1.25) : 0.0;
+            beat = std::min(beat, 2.4);
+
+            // ---- texture ------------------------------------------------------
+            double tex = 1;
+            const double boostN = t.boostMax > 0.05 ? clampd(t.boost / t.boostMax, 0, 1) : 0;
+            if (t.turbo) {
+                texPh += dt * (7.0 + 11.0 * boostN + 4.0 * n); texPh -= std::floor(texPh);
+                tex *= 1 + (0.05 + 0.24 * boostN) * std::sin(2 * PI * texPh);
+            }
+            if (t.rotary || t.twoStroke || t.flap) {
+                brapPh += dt * (15.0 + 9.0 * n); brapPh -= std::floor(brapPh);
+                const double d = 0.5 + 0.5 * std::sin(2 * PI * brapPh);
+                tex *= 1 + (t.flap ? 0.45 : 0.28) * (1 - 0.5 * n) * (d * d - 0.35);
+            }
+            double clatter = 1;
+            if (t.diesel) {
+                clatPh += dt * (10.0 + 9.0 * n); clatPh -= std::floor(clatPh);
+                const double d = 0.5 + 0.5 * std::sin(2 * PI * clatPh);
+                clatter = 1 + 0.50 * (d * d * d * d - 0.2);
+            }
+
+            // Rough running (burn variation, and the idle lope of a big cam) as a slow random wander.
+            roughT -= dt;
+            if (roughT <= 0) { roughT = 1.0 / (5.0 + 6.0 * n); roughTarget = rng.bi(); }
+            rough += (roughTarget - rough) * (1 - std::exp(-dt / 0.035));
+            const double wander = 1 + (0.6 * t.burnVar + 0.10 * (1 - n)) * rough * 2.0;
+
+            low  = level * loShare * beat * tex * wander;
+            high = level * hiShare * (0.55 + 0.45 * beat) * tex * clatter * (1 + 0.30 * boostN) * (0.62 + 0.38 * n + 0.20 * load);
+            if (t.turbo) high *= 1 + 0.25 * boostN;
+
+            if (t.limiter) { limiterPh += dt * 11; if (std::fmod(limiterPh, 1.0) > 0.55) { low *= 0.30; high *= 0.30; } }
+            wasRunning = true;
+        } else if (t.cranking) {
+            // Starter motor: a coarse, slow churn until the engine catches.
+            crankPh += dt * 11; const double c = 0.5 + 0.5 * std::sin(2 * PI * crankPh);
+            low = 0.35 + 0.35 * c; high = 0.15 + 0.2 * c;
+            wasRunning = false;
+        } else {
+            if (wasRunning) swapKick = std::max(swapKick, 0.8);   // a last shudder as it dies
+            wasRunning = false;
+            phase = 0;
+        }
+        low  = std::max(low, 0.9 * shiftKick); high = std::max(high, 0.5 * shiftKick);
+        low  = std::max(low, 0.7 * swapKick);
+        o.low = clampd(low, 0, 1); o.high = clampd(high, 0, 1);
+        return o;
+    }
+
+private:
+    double phase = 0, crankPh = 0, limiterPh = 0, shiftKick = 0, swapKick = 0;
+    double texPh = 0, brapPh = 0, clatPh = 0, load = 0;
+    double rough = 0, roughTarget = 0, roughT = 0;
+    bool wasShifting = false, wasRunning = false;
+    int lastEng = -1;
+    Rng rng;
+};
+
+// =============================================================================
+//  12. XBOX-STYLE CONTROLLER (XInput)
+// =============================================================================
+//  XInput is loaded at run time (xinput1_4, then 1_3, then 9_1_0), so the program
+//  still starts on a Windows without it, and the keyboard keeps working either way.
+
+// XInput button bits, plus the analog triggers as extra bits.
+constexpr unsigned PadDpadUp = 0x0001, PadDpadDown = 0x0002, PadDpadLeft = 0x0004, PadDpadRight = 0x0008;
+constexpr unsigned PadStart  = 0x0010, PadBack     = 0x0020, PadLThumb    = 0x0040, PadRThumb     = 0x0080;
+constexpr unsigned PadLB     = 0x0100, PadRB       = 0x0200, PadA         = 0x1000, PadB          = 0x2000;
+constexpr unsigned PadX      = 0x4000, PadY        = 0x8000, PadRT        = 0x10000, PadLT        = 0x20000;
+
+struct PadSample {
+    bool connected = false;
+    unsigned buttons = 0;
+    double rt = 0, lt = 0;         // triggers, 0..1 after the dead zone
+    double lx = 0, ly = 0;         // left stick, -1..1 after the dead zone
+};
+
+class Gamepad {
+public:
+    Gamepad() {
+        for (const char* dll : {"xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"}) {
+            lib = LoadLibraryA(dll);
+            if (lib) {
+                getState = reinterpret_cast<GetStateFn>(reinterpret_cast<void*>(GetProcAddress(lib, "XInputGetState")));
+                setState = reinterpret_cast<SetStateFn>(reinterpret_cast<void*>(GetProcAddress(lib, "XInputSetState")));
+                if (getState && setState) break;
+                FreeLibrary(lib); lib = nullptr; getState = nullptr; setState = nullptr;
+            }
+        }
+        if (lib) worker = std::thread([this] { loop(); });
+    }
+    ~Gamepad() {
+        stopAll();
+        if (worker.joinable()) worker.join();
+        if (lib) FreeLibrary(lib);
+    }
+
+    PadSample sample() const { std::lock_guard<std::mutex> l(mx); return cur; }
+    // Called by the screen thread with the latest engine state.
+    void feed(const Telemetry& t, int engine, bool rumble) {
+        std::lock_guard<std::mutex> l(mx); tel = t; eng = engine; rumbleOn = rumble; fedAt = std::chrono::steady_clock::now();
+    }
+    void stopAll() { quit = true; }
+
+private:
+    struct XGamepad { WORD buttons; BYTE lt, rt; SHORT lx, ly, rx, ry; };
+    struct XState { DWORD packet; XGamepad pad; };
+    struct XVibration { WORD left, right; };
+    using GetStateFn = DWORD (WINAPI*)(DWORD, XState*);
+    using SetStateFn = DWORD (WINAPI*)(DWORD, XVibration*);
+
+    HMODULE lib = nullptr; GetStateFn getState = nullptr; SetStateFn setState = nullptr;
+    mutable std::mutex mx;
+    PadSample cur; Telemetry tel; int eng = -1; bool rumbleOn = true;
+    std::chrono::steady_clock::time_point fedAt = std::chrono::steady_clock::now();
+    std::atomic<bool> quit{false};
+    std::thread worker;
+
+    static double trig(BYTE v) { const double d = 30; return v <= d ? 0 : (v - d) / (255 - d); }
+    static double stick(SHORT v, SHORT other, double& o) {
+        const double x = v, y = other, m = std::sqrt(x * x + y * y), dz = 7849;
+        if (m <= dz) { o = 0; return 0; }
+        const double s = std::min(1.0, (m - dz) / (32767 - dz)) / m; o = y * s; return x * s;
+    }
+
+    void loop() {
+        RumbleModel rumble;
+        int active = -1; WORD lastL = 1, lastR = 1;
+        auto prev = std::chrono::steady_clock::now();
+        double scanWait = 0;
+
+        while (!quit) {
+            const auto now = std::chrono::steady_clock::now();
+            const double dt = std::min(0.05, std::chrono::duration<double>(now - prev).count()); prev = now;
+
+            // ---- read the controller --------------------------------------
+            PadSample s;
+            if (getState) {
+                if (active < 0) {
+                    scanWait -= dt;
+                    if (scanWait <= 0) {
+                        scanWait = 1.0;
+                        for (DWORD i = 0; i < 4 && active < 0; ++i) {
+                            XState st{};
+                            if (getState(i, &st) == ERROR_SUCCESS) active = static_cast<int>(i);
+                        }
+                    }
+                }
+                if (active >= 0) {
+                    XState st{};
+                    if (getState(static_cast<DWORD>(active), &st) == ERROR_SUCCESS) {
+                        s.connected = true;
+                        const auto& p = st.pad;
+                        s.buttons = p.buttons;
+                        s.rt = trig(p.rt); s.lt = trig(p.lt);
+                        if (s.rt > 0.08) s.buttons |= PadRT;
+                        if (s.lt > 0.08) s.buttons |= PadLT;
+                        s.lx = stick(p.lx, p.ly, s.ly);
+                    } else { active = -1; scanWait = 0.5; }
+                }
+            }
+            { std::lock_guard<std::mutex> l(mx); cur = s; }
+
+            // ---- rumble that follows the engine (see RumbleModel) ----------
+            Telemetry t; int e; bool on; double sinceFed;
+            { std::lock_guard<std::mutex> l(mx); t = tel; e = eng; on = rumbleOn; sinceFed = std::chrono::duration<double>(now - fedAt).count(); }
+            const RumbleOut ro = rumble.step(t, e, on, sinceFed < 0.5, dt);
+            const WORD wl = static_cast<WORD>(ro.low * 65535), wr = static_cast<WORD>(ro.high * 65535);
+            if (setState && active >= 0 && s.connected && (wl != lastL || wr != lastR)) {
+                XVibration v{wl, wr}; setState(static_cast<DWORD>(active), &v); lastL = wl; lastR = wr;
+            }
+            if (!s.connected) { lastL = lastR = 1; }
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        }
+        if (setState) for (DWORD i = 0; i < 4; ++i) { XVibration v{0, 0}; setState(i, &v); }
+    }
+};
+
+static Gamepad* g_padForExit = nullptr;
+static BOOL WINAPI padCtrlHandler(DWORD type) {
+    (void)type;
+    if (g_padForExit) { g_padForExit->stopAll(); Sleep(60); }
+    return FALSE;                                   // let the default handler end the program
+}
+#endif
+
+// =============================================================================
+//  13. THE INTERACTIVE PROGRAM
 // =============================================================================
 
 static std::atomic<bool> g_quit{false};
@@ -1961,6 +2289,12 @@ static int runInteractive() {
         return 1;
     }
 
+#if defined(_WIN32)
+    Gamepad pad; g_padForExit = &pad; SetConsoleCtrlHandler(padCtrlHandler, TRUE);
+    bool rumbleOn = true, padWasConnected = false;
+    unsigned padPrev = 0; double padRepeat = 0; int padRepeatDir = 0;
+    int volPrev = 0; double volRepeat = 0;
+#endif
     Console con; WavWriter wav; std::string note; int recCount = 0;
     double latched = 0, blip = 0; unsigned frame = 0;
     auto last = std::chrono::steady_clock::now(), start = last;
@@ -1973,7 +2307,37 @@ static int runInteractive() {
         auto say = [&](const std::string& s) { note = s; noteUntil = T + 4; };
 
         int want = current;
-        for (int k : con.poll()) {
+        std::vector<int> pressed = con.poll();
+#if defined(_WIN32)
+        // ---- controller -> the same key codes the keyboard produces ----------
+        const PadSample ps = pad.sample();
+        double padGas = 0, padBrake = 0; bool padClutch = false;
+        if (ps.connected) {
+            if (!padWasConnected) { padWasConnected = true; say("Controller connected: RT gas, LT brake, A ignition, B/X gear, D-pad engine, Start rumble"); }
+            const unsigned edge = ps.buttons & ~padPrev;
+            auto btn = [&](unsigned b) { return (edge & b) != 0; };
+            if (btn(PadA))      pressed.push_back('e');                 // A: ignition
+            if (btn(PadB))      pressed.push_back('x');                 // B: gear up
+            if (btn(PadX))      pressed.push_back('z');                 // X: gear down
+            if (btn(PadY))      pressed.push_back('g');                 // Y: automatic gearbox
+            if (btn(PadLB))     pressed.push_back(' ');                 // LB: blip
+            if (btn(PadLThumb)) pressed.push_back('t');                 // left stick click: traction control
+            if (btn(PadRThumb)) pressed.push_back('c');                 // right stick click: microphone
+            if (btn(PadBack))   pressed.push_back('a');                 // Back/View: auto-drive
+            if (btn(PadStart)) { rumbleOn = !rumbleOn; say(rumbleOn ? "Controller rumble on" : "Controller rumble off"); }
+            int dir = (ps.buttons & PadDpadRight) || ps.lx > 0.6 ? 1 : (ps.buttons & PadDpadLeft) || ps.lx < -0.6 ? -1 : 0;
+            if (dir != padRepeatDir) { padRepeatDir = dir; padRepeat = 0.45; if (dir) pressed.push_back(dir > 0 ? KRight : KLeft); }
+            else if (dir && (padRepeat -= dt) <= 0) { padRepeat = 0.22; pressed.push_back(dir > 0 ? KRight : KLeft); }
+            int vol = (ps.buttons & PadDpadUp) ? 1 : (ps.buttons & PadDpadDown) ? -1 : 0;
+            if (vol != volPrev) { volPrev = vol; volRepeat = 0.4; if (vol) pressed.push_back(vol > 0 ? '+' : '-'); }
+            else if (vol && (volRepeat -= dt) <= 0) { volRepeat = 0.15; pressed.push_back(vol > 0 ? '+' : '-'); }
+            padGas = ps.rt; padBrake = ps.lt * 0.85; padClutch = (ps.buttons & PadRB) != 0;
+            if ((edge & (PadRT | PadLT)) && autoOn) { autoOn = false; say("Auto-drive off, you have the pedals"); latched = 0; }
+            if (edge & (PadRT | PadLT)) latched = 0;
+        } else if (padWasConnected) { padWasConnected = false; say("Controller disconnected"); }
+        padPrev = ps.connected ? ps.buttons : 0;
+#endif
+        for (int k : pressed) {
             if (k >= 'A' && k <= 'Z') k += 32;
             if (k == 'q' || k == 3) g_quit = true;
             else if (k == 'w' || k == 's') { if (autoOn) { autoOn = false; say("Auto-drive off, you have the pedals"); } latched = 0; }
@@ -2010,11 +2374,19 @@ static int runInteractive() {
         thrCmd = std::max({con.gasLevel(), latched, blip > 0 ? 0.85 : 0.0});
         brakeCmd = con.braking ? 0.85 : 0.0;
         clutchCmd = con.clutch ? 1.0 : 0.0;
+#if defined(_WIN32)
+        thrCmd = std::max(thrCmd.load(), padGas);
+        brakeCmd = std::max(brakeCmd.load(), padBrake);
+        if (padClutch) clutchCmd = 1.0;
+#endif
         if (tooFast.exchange(false)) say("Too fast for that gear: it would over-rev the engine");
 
         Telemetry t; std::vector<float> rec; std::unique_ptr<Engine> dead; bool isRec;
         { std::lock_guard<std::mutex> l(mx); t = shown; rec.swap(recorded); dead = std::move(outgoing); isRec = recording; }
         dead.reset();
+#if defined(_WIN32)
+        pad.feed(t, current, rumbleOn);
+#endif
         if (wav.active() && !rec.empty()) wav.write(rec.data(), rec.size());
 
         std::this_thread::sleep_for(std::chrono::milliseconds(8));          // read keys often, draw less often
@@ -2067,12 +2439,16 @@ static int runInteractive() {
         screenWrite(o);
     }
     audio.stop();
+#if defined(_WIN32)
+    pad.stopAll();
+    g_padForExit = nullptr;
+#endif
     if (wav.active()) { wav.write(recorded.data(), recorded.size()); wav.close(); }
     return 0;
 }
 
 // =============================================================================
-//  12. MAIN
+//  14. MAIN
 // =============================================================================
 
 // Runs every engine through a start, an idle and full throttle, and checks the results.

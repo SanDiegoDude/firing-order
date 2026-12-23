@@ -71,6 +71,20 @@ In the program's folder, run `./firing-order` (just `firing-order` in the Window
 
 **On Linux and macOS**, use a terminal that reports key releases, such as kitty, Ghostty or foot. WezTerm can too, once you set [`config.enable_kitty_keyboard = true`](https://wezterm.org/config/lua/config/enable_kitty_keyboard.html). Others work, but the pedals are less precise and you can't hold two at once, so there is no launch control.
 
+**On Windows**, an Xbox-style controller works as well. The keyboard is unchanged. Quit and record stay on `Q` and `R`.
+
+| Control | Action | Control | Action |
+|---|---|---|---|
+| Right trigger | Gas (analog) | Left trigger | Brake (analog) |
+| Right bumper | Clutch | Left bumper | Blip the throttle |
+| A | Ignition | Y | Automatic gearbox |
+| B / X | Gear up / down | D-pad left/right, or left stick | Change engine |
+| D-pad up / down | Volume | Back | Let it drive itself |
+| Left stick click | Traction control | Right stick click | Microphone: outside, engine bay, cabin |
+| Start | Rumble on / off | Keyboard `Q` / `R` | Quit / record |
+
+**Rumble** follows the engine: idle lope, load, limiter and gear shifts. Start turns it on or off. XInput is loaded at run time, so the program still starts if Windows has no controller support.
+
 ## Write sound files
 
 ```sh
