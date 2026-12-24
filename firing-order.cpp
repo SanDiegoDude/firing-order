@@ -280,6 +280,9 @@ struct EngineSpec {
     double burnVar = 0.03;                       // how much each combustion differs
     double burnDur = 52;
     bool   flap = false;                         // the sound comes from a loose flap, see flapSound()
+    bool   uniflow = false;                      // two-stroke: exhaust valves in the head (evo..evc), ports round the liner (ivo), blown airbox
+    double airbox = 0;                           // uniflow: bar at redline from the gear-driven blower, before the exhaust carries the turbo
+    bool   governed = false;                     // the pedal sets a speed and a governor finds the fuel for it
 
     double headerDia = 0.042;
     std::vector<PipeSpec> exhaust;               // per bank, collector to tip
@@ -415,6 +418,11 @@ static RealVehicle realVehicle(const std::string& name) {
     else if (name == "Cruiser V-twin") set("Harley Road King M8 107 + rider", 457, 0.65, 0.015, 0.90, 0.9315, {9.593, 6.65, 4.938, 4.00, 3.407, 2.875}, 1.0, 0.3276, "");
     else if (name == "Superbike Four") set("BMW S 1000 RR (2019) + rider", 272, 0.30, 0.015, 0.92, 1.4791, {11.5749, 9.1436, 7.5519, 6.5593, 5.9471, 5.5142}, 1.0, 0.3204, "");
     else if (name == "Two-stroke Dirt Bike") set("KTM 200 XC-W + rider", 175, 0.60, 0.020, 0.92, 2.5066, {27.619, 22.486, 17.921, 14.889, 12.953, 10.881}, 1.0, 0.3366, "primary 23/73, gears 13:33 15:31 17:28 19:26 21:25 20:20, secondary 14:48; rear 120/90-18");
+    // Locomotives drive through a generator and motors; a few notional gears stand in for that here. The gears, drag and
+    // vehicles below are estimates, and torque is calibrated to about 2,460, 3,280 and 560 kW at full speed.
+    else if (name == "EMD 645 Diesel") set("four-axle diesel-electric locomotive", 118000, 11, 0.002, 0.85, 0.88, {6.80, 4.60, 3.20, 2.20, 1.50, 1.05}, 1.0, 0.508, "estimated");
+    else if (name == "Cummins QSK95 Diesel") set("four-axle passenger locomotive", 125000, 9, 0.002, 0.85, 0.79, {10.0, 6.90, 4.80, 3.40, 2.42, 1.72}, 1.0, 0.508, "estimated");
+    else if (name == "Cummins KTA19 Diesel") set("40 t hauler", 40000, 12, 0.020, 0.85, 0.98, {6.50, 4.50, 3.10, 2.12, 1.46, 1.00}, 7.8, 0.80, "estimated");
     else if (name == "Semi-truck Diesel") set("Freightliner Cascadia DD13 at 17 t", 17000, 0.60 * 10.66, 0.0065, 0.85, 0.9114, {14.40, 12.29, 8.56, 7.30, 6.05, 5.16, 4.38, 3.74, 3.20, 2.73, 2.29, 1.95, 1.62, 1.38, 1.17, 1.00, 0.86, 0.73}, 3.08, 0.507, "18-speed RTLO-16918B, axle 3.08 assumed");
     if (name == "Twin-rotor Rotary") v.cda = 0.30 * (0.816 * 69.7 * 0.0254 * 52.8 * 0.0254);
     return v;
@@ -567,7 +575,8 @@ public:
 
         double torque = 0, knock = 0, runnerFlow = 0;
         for (auto& c : cyls) {
-            if (spec.kind == Kind::TwoStroke) stepTwoStroke(c, dTheta, torque, knock, runnerFlow);
+            if (spec.uniflow)                 stepUniflow(c, dTheta, torque, knock, runnerFlow);
+            else if (spec.kind == Kind::TwoStroke) stepTwoStroke(c, dTheta, torque, knock, runnerFlow);
             else                              stepFourStroke(c, dTheta, torque, knock, runnerFlow);
         }
 
@@ -629,7 +638,7 @@ private:
     double Aex = 0, Ain = 0, Athr = 0, Vpl = 0;
 
     double omega = 0, thetaDeg = 0;
-    double pedal = 0, thr = 0, thrLP = 0, idleTrim = 0.02, idleAir = 0, idleSpark = 1, rateLP = 0, lastRpm = 0, brake = 0;
+    double pedal = 0, thr = 0, thrLP = 0, idleTrim = 0.02, idleAir = 0, idleSpark = 1, govTrim = 0.1, rateLP = 0, lastRpm = 0, brake = 0;
     double gasTarget = 0, brakeTarget = 0, clutchTarget = 0, clutchPedal = 0, want = 0, alpha = 0, lastOmega = 0;
     double pPlenum = PATM, boost = 0, turbo = 0, exFlow = 0, exFlowRef = 1, throttleFlow = 0;
     double heat = 0.4, torqueLP = 0, peakTorque = 100;
@@ -887,13 +896,14 @@ private:
         const double shown = spec.litres * (spec.kind == Kind::Rotary ? 2 : 1);
         peakTorque = 95 * shown * perCycle * (1 + 0.8 * spec.boostBar);
         exFlowRef = shown * 1e-3 * perCycle * 1.1 * spec.redline / 120 * 0.42;
+        if (spec.governed) exFlowRef *= 0.55 * (1 + spec.boostBar) / 0.42;      // big diesels breathe freely at any load: scale to full-boost flow
         gTop = spec.redline * 2 * PI / 60 / (spec.vmax / 3.6);
         rv = realVehicle(spec.name);
         if (rv.real) {
             // v6: alternate gearboxes are scaled so their top gear equals the real stock top gear.
             gTop = rv.gear[rv.n - 1] * rv.fd / rv.tyreR;
             etaNow = rv.eta;
-            const double stallW = clampd(0.45 * spec.redline, 1400.0, 4500.0) * 2 * PI / 60;
+            const double stallW = (spec.redline < 1500 ? 0.65 * spec.redline : clampd(0.45 * spec.redline, 1400.0, 4500.0)) * 2 * PI / 60;
             convC = 95 * spec.litres * (spec.kind == Kind::Rotary ? 2 : 1) * rv.kTq / (stallW * stallW);
         } else {
             const double stallW = clampd(0.45 * spec.redline, 1400.0, 4500.0) * 2 * PI / 60;
@@ -1038,14 +1048,15 @@ private:
         lastRpm = r;
         if (ignition && !holdRpm && r < spec.idle * 2.2 && thrLP < 0.03 && catchT <= 0 && !(gear > 0 && locked))
             idleTrim = clampd(idleTrim + clampd(err, -0.3, 0.4) * DT * (spec.diesel ? 0.35 : 0.014), 0.0005, spec.diesel ? 0.45 : 0.08);
-        if (spec.diesel) { thr = clampd(std::max(thrLP, clampd(idleTrim + 0.30 * err, 0, 0.5)), 0, 1); idleAir = 0; }
+        if (spec.governed) { thr = governor(r, red); idleAir = 0; }
+        else if (spec.diesel) { thr = clampd(std::max(thrLP, clampd(idleTrim + 0.30 * err, 0, 0.5)), 0, 1); idleAir = 0; }
         else             { thr = clampd(thrLP, 0, 1); idleAir = clampd(idleTrim + 0.012 * err - 0.002 * rateLP, 0, 0.12); }
         idleSpark = r < spec.idle * 1.5 && thr < 0.05 ? clampd(1 + 2.5 * err, 0.45, 1.25) : 1;
         if (!ignition) thr = idleAir = 0;
 
         // Rev limiter: cuts the spark until the revs have dropped a little. Holding the brake
         // and the gas in first gear uses it as launch control, at a lower speed.
-        const double lim = launchHold ? spec.idle + 0.42 * (red - spec.idle) : red;
+        const double lim = launchHold ? spec.idle + 0.42 * (red - spec.idle) : spec.governed ? red * 1.08 : red;   // governed: overspeed trip only
         if (limiting) { limitHold -= DT; if (limitHold <= 0 && r < lim * 0.978) limiting = false; }
         else if (r > lim && !holdRpm) { limiting = true; limitHold = 0.012; }
 
@@ -1062,6 +1073,7 @@ private:
         if (spec.blown == Blown::Turbo) {
             double drive = clampd(exFlow / exFlowRef, 0, 1.6);
             double target = std::min(1.0, std::pow(drive, 0.8) * (0.25 + 0.75 * thr));
+            if (spec.uniflow) target *= clampd(r / red, 0, 1);     // much of the flow is cool scavenge air: the turbine lives on fuel burnt per second
             double tau = (target > turbo ? 0.55 : 0.85) * spec.spool;
             turbo += (target - turbo) * DT / tau;
             boost = spec.boostBar * 1e5 * turbo * turbo;
@@ -1087,8 +1099,21 @@ private:
         } else if (spec.blown == Blown::Roots) {
             boost = spec.boostBar * 1e5 * smooth01(thr * 1.3) * clampd(r / red * 1.8, 0, 1);
         }
+        if (spec.uniflow) {
+            // No crankcase pumping, so it cannot breathe without a blower: the crank drives one through gears.
+            // With a turbo, the same gears turn the compressor until the exhaust can spin it faster.
+            boost = std::max(boost, spec.airbox * 1e5 * r / red);
+            if (spec.blown == Blown::Turbo && spec.boostBar > 0) turbo = std::max(turbo, std::sqrt(boost / (spec.boostBar * 1e5)));
+        }
         double load = clampd(exFlow / exFlowRef, 0, 1);
         heat += (load - heat) * DT * 1.2;
+    }
+    // Speed governor of a locomotive or generator set: the pedal is the speed lever. Returns the fuel, 0..1.
+    double governor(double r, double red) {
+        if (holdRpm) return thrLP;                                      // dyno: the brake holds the speed, the pedal is the fuel
+        const double err = (spec.idle + thrLP * (red - spec.idle) - r) / red, fuel = govTrim + 20 * err;
+        if (ignition && catchT <= 0 && ((fuel < 1 && err > 0) || (fuel > 0 && err < 0))) govTrim = clampd(govTrim + 8 * err * DT, 0, 1);
+        return clampd(fuel, 0, r < spec.idle * 0.7 ? 0.4 : 1.0);        // a little fuel is enough to start on
     }
     bool spark = false;
     double kOpen = 0, kClose = 0;                                       // throttle plate speed
@@ -1106,7 +1131,7 @@ private:
             if (!ignition || limiting || catchT > 0) return;
             double full = c.mf * 1.75e6;
             c.Q = full * std::min(1.0, thr) * (1 + spec.burnVar * rng.gauss()) * c.trim;
-            if (rpm() > spec.redline * 0.97) c.Q *= clampd((spec.redline * 1.03 - rpm()) / (spec.redline * 0.06), 0, 1);
+            if (!spec.governed && rpm() > spec.redline * 0.97) c.Q *= clampd((spec.redline * 1.03 - rpm()) / (spec.redline * 0.06), 0, 1);
             c.burnStart = -9 - 7 * n; c.burnDur = 62;
             c.burning = c.Q > 0; c.xb = 0;
             c.mf *= 1 - 0.9 * clampd(c.Q / std::max(full, 1e-9), 0, 1);      // oxygen used up
@@ -1268,6 +1293,29 @@ private:
             const double md = valveFlow(c.Pcc, 330, Vcc, Pp, 305, c.runner.Z, Ain * 1.1, Up);
             c.Pcc -= GAM * RGAS * 305 * md * DT / Vcc;
         }
+        finishRunner(c, Up, runnerFlow);
+    }
+
+    // ---- uniflow two-stroke: exhaust valves in the head, liner ports fed from the airbox ----
+    // Air enters at the bottom and pushes the burnt gas out at the top. The plenum is the airbox.
+    void stepUniflow(Cylinder& c, double dTheta, double& torque, double& knock, double& runnerFlow) {
+        double a = thetaDeg - c.s.fireDeg;
+        if (a < 0) a += 360;
+        const double ph = a > 180 ? a - 360 : a;
+        const double shut = spec.evc - 360;
+        if (c.lastPh < -75 && ph >= -75) armCombustion(c);
+        if (c.lastPh < -8 && ph >= -8 && c.burning) tick += 0.5 + 0.4 * rng.uni();         // unit injector
+        if (c.lastPh < shut && ph >= shut) tick += 0.35 + 0.3 * rng.uni();                 // exhaust valves seat
+        c.lastPh = ph;
+
+        compress(c, volume(a), ph, dTheta, PATM, torque, knock);
+        const double u = clampd((a - spec.evo) / (spec.evc - spec.evo), 0, 1);
+        exhaustFlow(c, Aex * 1.5 * std::min(1.0, 1.25 * std::sin(PI * u)));                // a poppet cam that dwells wide open
+
+        c.runner.arrive(1.0);
+        double Up = 0;
+        const double Ap = Ain * 1.7 * opening(a, spec.ivo, 360 - spec.ivo);
+        if (Ap > 1e-9) intakeMass(c, valveFlow(c.P, c.T, c.V, PATM + 2 * c.runner.outB, 330, c.runner.Z, Ap, Up));
         finishRunner(c, Up, runnerFlow);
     }
 
@@ -2042,6 +2090,60 @@ static std::vector<EngineSpec> makeEngines() {
         s.runnerLen = 0.12; s.plenum = 0.6; s.ductLen = 0.25; s.inLevel = 0; s.mechLevel = 0;
         s.mass = 80; s.vmax = 40; s.gears = 3; s.spread = 3.4; s.shiftTime = 0.15; s.grip = 0.70; s.squeal = 0; s.pedalTime = 0.10;
         s.exh = Exh::OpenPipe;
+    });
+
+    add("EMD 645 Diesel", "169 L two-stroke locomotive V16, 904 rpm", [](EngineSpec& s) {
+        // 16-645E3C: 230.2 x 254 mm, 45 degree V, uniflow scavenged. Each cylinder fires every turn, 22.5 degrees apart.
+        s.kind = Kind::TwoStroke; s.uniflow = true; s.diesel = true; s.governed = true;
+        const int order[16] = {1, 8, 9, 16, 3, 6, 11, 14, 4, 5, 12, 13, 2, 7, 10, 15};
+        for (int k = 0; k < 16; ++k) {            // a branch, then along the manifold to the turbine at the end (lengths estimated)
+            const int along = (order[k] - 1) % 8, side = (order[k] - 1) / 8;
+            s.cyl.push_back({k * 22.5, 0, 0.55 + 0.42 * along + 0.05 * side, -1});
+        }
+        s.litres = 169; s.boreStroke = 0.906; s.compression = 14.5; s.rodRatio = 2.3; s.idle = 318; s.redline = 904; s.inertia = 700;
+        s.evo = 104; s.evc = 241; s.ivo = 135; s.burnVar = 0.045;
+        s.headerDia = 0.115;
+        s.exhaust = {{0.7, 0.36, 5000, 0.96}, {0.45, 0.20, 2600, 0.80}, {1.3, 0.46, 6000, 0.97}};      // collector, turbine, stack
+        s.exNoise = 0.6; s.airHz = 4200; s.runnerLen = 0.18; s.plenum = 900; s.ductLen = 1.6;
+        s.blown = Blown::Turbo; s.boostBar = 1.45; s.airbox = 0.36; s.spool = 1.9; s.whistle = 1.4;
+        s.inLevel = 0.30; s.mechLevel = 0.40; s.vmax = 165; s.shiftTime = 0.45;
+        s.block = {{310, 820, 1750}};
+        s.grip = 0.30; s.squeal = 0; s.pedalTime = 0.60;
+        s.exh = Exh::Turbo;
+    });
+
+    add("Cummins QSK95 Diesel", "95 L four-stroke locomotive V16, muffled", [](EngineSpec& s) {
+        // 190 x 210 mm. The firing order and pipe lengths are estimates.
+        s.diesel = true; s.governed = true;
+        const int side[16] = {0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0};
+        const int pos[16]  = {0, 3, 6, 1, 5, 2, 7, 4, 7, 4, 1, 6, 2, 5, 0, 3};
+        for (int k = 0; k < 16; ++k) s.cyl.push_back({k * 45.0, 0, 0.40 + 0.16 * (pos[k] % 4) + 0.10 * side[k] + 0.22 * (pos[k] / 4), -1});
+        s.litres = 95; s.boreStroke = 0.905; s.compression = 15.5; s.rodRatio = 1.9; s.idle = 600; s.redline = 1800; s.inertia = 130;
+        s.evo = 126; s.evc = 372; s.ivo = 348; s.ivc = 575; s.burnVar = 0.03;
+        s.headerDia = 0.085;
+        s.exhaust = {{0.6, 0.26, 4000, 0.93}, {1.6, 0.36, 3000, 0.95}, {1.5, 0.95, 1100, 0.84}, {1.2, 0.42, 4000, 0.97}};   // turbines, pipe, catalyst, outlet
+        s.steep = 0.6; s.exNoise = 0.35; s.airHz = 3200; s.runnerLen = 0.30; s.plenum = 260; s.ductLen = 1.2;
+        s.blown = Blown::Turbo; s.boostBar = 2.5; s.spool = 1.6; s.whistle = 1.4;
+        s.inLevel = 0.28; s.mechLevel = 0.40; s.vmax = 200; s.shiftTime = 0.45;
+        s.block = {{520, 1250, 2500}};
+        s.grip = 0.30; s.squeal = 0; s.pedalTime = 0.50;
+        s.exh = Exh::Stock;
+    });
+
+    add("Cummins KTA19 Diesel", "19 L generator straight six, governed at 1800", [](EngineSpec& s) {
+        // 159 x 159 mm. Generator sets run it at a constant 1800 rpm. The pipe lengths are estimates.
+        s.diesel = true; s.governed = true;
+        s.cyl = layout(even(6), {0}, {0.62, 0.38, 0.50, 0.34, 0.56, 0.44});
+        s.litres = 18.9; s.compression = 14.5; s.idle = 700; s.redline = 1800; s.inertia = 22;
+        s.evo = 126; s.evc = 372; s.ivo = 348; s.ivc = 580; s.burnVar = 0.045;
+        s.headerDia = 0.060;
+        s.exhaust = {{0.3, 0.090, 2600, 0.85}, {1.2, 0.150, 5000, 0.97}, {1.1, 0.400, 2000, 0.90}, {0.8, 0.150, 5000, 0.97}};
+        s.steep = 0.8; s.exNoise = 0.6; s.airHz = 4200; s.plenum = 25;
+        s.blown = Blown::Turbo; s.boostBar = 1.6; s.spool = 1.7; s.whistle = 1.5;
+        s.inLevel = 0.30; s.mechLevel = 0.55; s.vmax = 70; s.shiftTime = 0.45;
+        s.block = {{620, 1450, 2700}};
+        s.grip = 0.45; s.squeal = 0.3; s.pedalTime = 0.35;
+        s.exh = Exh::Stock;
     });
 
     for (EngineSpec& e : list) {          // v6: real mass and real gear count
@@ -2903,7 +3005,7 @@ static DynoResult runDyno(const EngineSpec& s, const Parts& p) {
     DynoResult d;
     Engine e(s); e.applyParts(p); e.dynoBegin();
     double a = 0, b = 0, c = 0, dd = 0;
-    const double lo = std::max(1000.0, s.idle * 1.15), hi = s.redline;
+    const double lo = s.redline < 1500 ? s.idle * 1.15 : std::max(1000.0, s.idle * 1.15), hi = s.redline;   // slow diesels never see 1000
     const int N = 26;
     for (int i = 0; i < N; ++i) {
         const double r = lo + (hi - lo) * i / (N - 1);
@@ -3462,16 +3564,17 @@ static int runInteractive() {
             put(hp);
             put(tq);
             std::string axis = "         ";
+            const bool slowAxis = dyno.pts.back().rpm < 1500; const double axisStep = slowAxis ? 100.0 : 1000.0;
             { std::string ax(dyno.pts.size(), ' ');
               for (int kr = 1; kr <= 20; ++kr) {
-                const double target = kr * 1000.0;
+                const double target = kr * axisStep;
                 if (target < dyno.pts.front().rpm - 1 || target > dyno.pts.back().rpm + 1) continue;
                 size_t best = 0; for (size_t i = 1; i < dyno.pts.size(); ++i) if (std::fabs(dyno.pts[i].rpm - target) < std::fabs(dyno.pts[best].rpm - target)) best = i;
                 const std::string lab = std::to_string(kr);
                 if (best + lab.size() <= ax.size() && (best == 0 || ax[best - 1] == ' ')) ax.replace(best, lab.size(), lab);
               }
               axis += ax; }
-            put("\x1b[38;5;245m" + axis + "  x1000 rpm\x1b[0m");
+            put("\x1b[38;5;245m" + axis + (slowAxis ? "  x100 rpm\x1b[0m" : "  x1000 rpm\x1b[0m"));
             if (specs[std::max(0, dynoEngine)].propeller) put("  \x1b[38;5;245mAircraft: engine crank power, propeller not fitted on the dyno.\x1b[0m");
             put("");
         }

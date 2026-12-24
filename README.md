@@ -4,7 +4,7 @@
 
 **[Watch the sizzle demo with sound](media/sizzle.mp4)** (60 seconds). It's just a vroom vroom simulator, but holy shit it's a fun one.
 
-Nineteen engines you can drive from your terminal. Every sound is simulated live in C++, with no audio samples and no third-party libraries.
+Twenty-two engines you can drive from your terminal. Every sound is simulated live in C++, with no audio samples and no third-party libraries.
 
 This is [SanDiegoDude](https://github.com/SanDiegoDude/firing-order)'s fork of [Meenic/firing-order](https://github.com/Meenic/firing-order). The original engines and physics are Meenic's (MIT). The **parts-v6** build adds:
 
@@ -13,11 +13,12 @@ This is [SanDiegoDude](https://github.com/SanDiegoDude/firing-order)'s fork of [
 - **gearing presets**, from salt flats to drag race and hill climb
 - **race timers** for 60 ft, 0–100 km/h (or 0–60 mph), 1/8 mile, 1/4 mile and 1 mile, plus **top speed** with the time and distance to reach it
 - **session bests** and a **dyno** with horsepower and torque curves
+- three **locomotive and generator diesels**: EMD 645, Cummins QSK95 and Cummins KTA19
 - launch hold, ABS, a throttle curve and cabin bass
 - real vehicle mass, drag, rolling resistance and gearing on most cars and bikes
 - an Xbox-style controller with rumble on Windows
 
-**Windows, no compiler:** download `firing-order-parts-v6-windows.zip` from [Releases](https://github.com/SanDiegoDude/firing-order/releases). The SHA-256 of `firing-order-parts-v6.exe` is `4da4cd5432f2a2a00690a8ec7ec64752319f816d10ecce35502456de0a413111`.
+**Windows, no compiler:** download `firing-order-parts-v6-windows.zip` from [Releases](https://github.com/SanDiegoDude/firing-order/releases). The SHA-256 of `firing-order-parts-v6.exe` is `4da4cd5432f2a2a00690a8ec7ec64752319f816d10ecce35502456de0a413111`. That download has the first nineteen engines; build from source for the locomotive and generator diesels.
 
 ## Contents
 
@@ -226,6 +227,11 @@ The line under the timers shows the **max speed** of the current run, with the t
 | **Sixes, fives and fours** | Air-cooled Flat-six, Turbo Straight-six, Rally Five-cylinder, Hot Hatch Four, Boxer Four Turbo |
 | **Bikes and oddballs** | Twin-rotor Rotary, Cruiser V-twin, Superbike Four, Two-stroke Dirt Bike, Fart Engine |
 | **Heavy and airborne** | Semi-truck Diesel, Radial Aircraft, Fighter-plane V12 |
+| **Locomotives and generators** | EMD 645 Diesel (20), Cummins QSK95 Diesel (21), Cummins KTA19 Diesel (22) |
+
+Step through them with `←` `→` (from the first engine, `←` goes straight to the last). `--list` shows the numbers that `--render` takes.
+
+The locomotive and generator diesels have a governor: the gas pedal sets an engine speed, and the governor finds the fuel to hold it, so the gas bar shows fuel rather than your foot. The EMD 645 is a two-stroke with exhaust valves in the head and air blown in through ports round the cylinder, so it fires 16 times a turn. Their pipe lengths, vehicles and gears are estimates, and so is the QSK95's firing order.
 
 ## How it makes sound
 
